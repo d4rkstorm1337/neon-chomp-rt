@@ -1,0 +1,8 @@
+=== NEON CHOMP RT · benchmark hors écran ===
+GPU          : NVIDIA GeForce RTX 3070
+Qualité      : PERFORMANCE (échelle 67 % · 1286x724 interne → 1920x1080)
+Ray tracing  : réflexions ON, ombres ponctuelles 0, AO OFF, FXAA ON, bloom ON
+Frames       : 360 en 0.34 s (simulation 60 Hz)
+Débit CPU    : 1067.7 images/s (0.94 ms/frame)
+Temps GPU    : 0.91 ms en moyenne → 1093.5 images/s (timestamps Vulkan)
+Échantillons : 360 mesures GPU

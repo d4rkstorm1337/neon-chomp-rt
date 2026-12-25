@@ -1,0 +1,294 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_EXT_ray_tracing_position_fetch : require
+#extension GL_GOOGLE_include_directive : require
+#include "rt_common.glsl"
+
+layout(location = 0) rayPayloadEXT Payload payload;
+layout(location = 1) rayPayloadEXT ShadowPayload shadowPayload;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 2, rgba16f) uniform image2D hdrOutput;
+
+const uint SHADOW_FLAGS = gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT;
+
+float rnd(inout uint s) {
+    s = s * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    w = (w >> 22u) ^ w;
+    return float(w & 0x00ffffffu) / 16777216.0;
+}
+
+float floorHit(vec3 ro, vec3 rd) {
+    if (rd.y < -1e-4) {
+        float t = -ro.y / rd.y;
+        return (t > 0.0004) ? t : -1.0;
+    }
+    return -1.0;
+}
+
+// Renvoie true si le rayon est bloqué. Le payload d'ombre est en location 1 et
+// le closest-hit est ignoré : seul le miss shader d'ombre écrit occluded = 1.
+bool occluded(vec3 origin, vec3 dir, float tmax) {
+    shadowPayload.occluded = 0;
+    traceRayEXT(tlas, SHADOW_FLAGS, 0xff, 0, 0, 1, origin, 0.0015, dir, tmax, 1);
+    return shadowPayload.occluded == 0;
+}
+
+vec3 evalDirect(vec3 N, vec3 V, vec3 L, vec3 albedo, vec3 F0, float roughness, float metallic) {
+    float ndl = max(dot(N, L), 0.0);
+    if (ndl <= 0.0) return vec3(0.0);
+    vec3 H = normalize(L + V);
+    float ndh = max(dot(N, H), 0.0);
+    float vdh = max(dot(V, H), 0.0);
+    float a = clamp(roughness, 0.035, 1.0);
+    float a4 = a * a * a * a;
+    float shin = clamp(2.0 / (a4 + 1e-5) - 2.0, 2.0, 4096.0);
+    vec3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
+    vec3 spec = F * ((shin + 8.0) / (8.0 * PI)) * pow(ndh, shin) * ndl;
+    vec3 diff = albedo * (1.0 - metallic) * (1.0 / PI) * ndl;
+    return diff + spec;
+}
+
+vec3 shadeLighting(vec3 P, vec3 N, vec3 V, vec3 albedo, vec3 emission, vec3 F0, float roughness, float metallic,
+                   float ao, int pointShadowCount, uint seed) {
+    vec3 col = emission;
+    vec3 origin = P + N * 0.006;
+
+    // Lumière clé directionnelle (la lune / le soleil froid du diorama)
+    vec3 L = normalize(U.light_dir.xyz);
+    float keyVis = occluded(origin, L, 90.0) ? 0.0 : 1.0;
+    col += evalDirect(N, V, L, albedo, F0, roughness, metallic) * U.light_col.rgb * U.light_dir.w * keyVis;
+
+    // 4 lumières ponctuelles : halo du joueur, super-gomme, fantôme, remplissage arène
+    for (int i = 0; i < 4; i++) {
+        float inten = U.point_col[i].w;
+        if (inten <= 0.0001) continue;
+        vec3 lp = U.point_pos[i].xyz;
+        float radius = U.point_pos[i].w;
+        vec3 d = lp - P;
+        float dist = length(d);
+        if (dist > radius) continue;
+        vec3 Lp = d / max(dist, 1e-4);
+        float att = pow(clamp(1.0 - dist / radius, 0.0, 1.0), 2.0) / (1.0 + 0.20 * dist * dist);
+        float vis = 1.0;
+        if (i < pointShadowCount) {
+            vis = occluded(origin, Lp, max(dist - 0.04, 0.05)) ? 0.0 : 1.0;
+        }
+        col += evalDirect(N, V, Lp, albedo, F0, roughness, metallic) * U.point_col[i].rgb * inten * att * vis;
+    }
+
+    // Environnement : ciel violet froid au-dessus, rebond magenta au sol
+    vec3 ambSky = vec3(0.026, 0.036, 0.095);
+    vec3 ambGround = vec3(0.032, 0.013, 0.042);
+    vec3 amb = mix(ambGround, ambSky, N.y * 0.5 + 0.5);
+    col += albedo * (1.0 - metallic) * amb * ao * 1.35;
+
+    // Reflet ambiant spéculaire très basse fréquence
+    float cosv = max(dot(N, V), 0.0);
+    vec3 envSpec = mix(ambGround, ambSky, N.y * 0.5 + 0.5) * 1.4;
+    col += F0 * envSpec * ao * (1.0 - roughness * 0.7);
+    return col;
+}
+
+// Occlusion ambiante : rayons courts dans un hémisphère cosinus.
+float computeAO(vec3 P, vec3 N, uint seed, float strength) {
+    int n = int(U.params.y + 0.5);
+    if (n <= 0) return 1.0;
+    vec3 t = normalize(abs(N.y) < 0.95 ? cross(N, vec3(0.0, 1.0, 0.0)) : cross(N, vec3(1.0, 0.0, 0.0)));
+    vec3 b = cross(N, t);
+    vec3 origin = P + N * 0.005;
+    float occ = 0.0;
+    uint s = seed * 747796405u + 2891336453u;
+    for (int i = 0; i < n; i++) {
+        float r1 = rnd(s);
+        float r2 = rnd(s);
+        float rr = sqrt(r1);
+        float phi = 2.0 * PI * r2;
+        vec3 dir = normalize(t * (rr * cos(phi)) + b * (rr * sin(phi)) + N * sqrt(max(0.0, 1.0 - r1)));
+        if (occluded(origin, dir, 1.5)) occ += 1.0;
+    }
+    return 1.0 - strength * (occ / float(n));
+}
+
+// ----------------------------------------------------------------------------
+// Sol : immense miroir noir parcouru de lignes néon, cadre d'arène et anneau.
+// ----------------------------------------------------------------------------
+struct FloorMat {
+    vec3 albedo;
+    vec3 emission;
+    float roughness;
+};
+
+const vec3 FLOOR_F0 = vec3(0.36, 0.39, 0.54);
+
+FloorMat evalFloor(vec2 w) {
+    float time = U.cam_pos.w;
+    vec2 mc = vec2(w.x + 14.0, w.y + 15.5);
+    vec2 cell = floor(mc);
+    vec2 q = fract(mc);
+    float ch = hash12(cell + 17.0);
+    bool inside = (w.x > -14.0 && w.x < 14.0 && w.y > -15.5 && w.y < 15.5);
+
+    vec2 de = min(q, 1.0 - q);
+    float seam = smoothstep(0.040, 0.0, min(de.x, de.y));
+    vec3 albedo = vec3(0.012, 0.014, 0.031) + 0.008 * ch * vec3(0.5, 0.35, 1.0);
+    vec3 emission = vec3(0.0);
+
+    // Marqueterie discrète : losange + croix par dalle
+    vec2 dq = q - 0.5;
+    float diamond = smoothstep(0.016, 0.0, abs(abs(dq.x) + abs(dq.y) - 0.29));
+    float crossline = smoothstep(0.012, 0.0, min(abs(dq.x), abs(dq.y)))
+                    * step(0.34, max(abs(dq.x), abs(dq.y)));
+    vec2 grad = clamp((w + vec2(14.0, 15.5)) / vec2(28.0, 31.0), 0.0, 1.0);
+    vec3 neon = mix(C_CYAN, C_MAGENTA, smoothstep(0.0, 1.0, grad.x));
+    float fade = smoothstep(48.0, 20.0, length(w));
+
+    if (inside) {
+        // couloirs du labyrinthe : lignes ténues pour ne pas gêner la lecture
+        emission += neon * (seam * 0.055 + diamond * 0.018 + crossline * 0.012);
+    } else {
+        float dist = length(w);
+        emission += mix(vec3(0.10, 0.25, 0.85), neon, 0.55) * seam * (0.11 + 0.17 * fade);
+        emission += neon * (diamond * 0.055 + crossline * 0.030) * (0.35 + 0.65 * fade);
+        // motif en chevrons au loin
+        float chev = smoothstep(0.045, 0.0, abs(fract(w.y * 0.12 + abs(w.x) * 0.06) - 0.5) - 0.36);
+        emission += vec3(0.35, 0.10, 0.55) * chev * 0.035 * (1.0 - fade);
+    }
+
+    // Seuil lumineux de la porte de la maison des fantômes (z = -3.0)
+    float door = exp(-pow((w.y + 3.0) / 0.062, 2.0)) * smoothstep(1.03, 0.88, abs(w.x));
+    float doorCore = exp(-pow((w.y + 3.0) / 0.022, 2.0)) * smoothstep(0.95, 0.80, abs(w.x));
+    emission += vec3(1.0, 0.20, 0.72) * (door * 0.75 + doorCore * 1.05);
+
+    // Cadre néon arrondi autour du labyrinthe (demi-tailles 15.3 x 16.8, rayon 2.1)
+    vec2 fq = abs(w) - vec2(15.3, 16.8) + 2.1;
+    float sdf = length(max(fq, vec2(0.0))) + min(max(fq.x, fq.y), 0.0) - 2.1;
+    float frameLine = exp(-abs(sdf) / 0.038);
+    float frameGlow = exp(-abs(sdf) / 0.42) * 0.22;
+    vec3 frameCol = mix(C_CYAN, C_MAGENTA, smoothstep(-14.5, 14.5, w.x));
+    emission += frameCol * (frameLine * 1.45 + frameGlow * 0.22);
+    float sdf2 = sdf - 0.34;
+    emission += frameCol.gbr * exp(-abs(sdf2) / 0.022) * 0.50;
+
+    // Anneau de l'arène (rayon 22.6) avec tirets animés
+    float rad = length(w);
+    float ang = atan(w.y, w.x);
+    float ring = exp(-pow((rad - 22.6) / 0.055, 2.0));
+    float dash = smoothstep(-0.15, 0.10, sin(ang * 32.0 + time * 0.38));
+    vec3 ringCol = mix(C_MAGENTA, C_CYAN, 0.5 + 0.5 * sin(ang * 2.0 + time * 0.22 + 0.8));
+    emission += ringCol * ring * (0.35 + 0.75 * dash) * 1.05;
+    float ring2 = exp(-pow((rad - 23.5) / 0.026, 2.0));
+    emission += vec3(0.55, 0.35, 1.0) * ring2 * 0.34;
+
+    // Balayage lumineux très lent autour de l'arène
+    float sweep = exp(-pow((ang - time * 0.22) / 0.11, 2.0)) * smoothstep(24.0, 18.0, rad) * (1.0 - fade);
+    emission += vec3(0.5, 0.25, 0.9) * sweep * 0.12;
+
+    return FloorMat(albedo, emission, 0.085);
+}
+
+vec3 shadeFloorBase(vec3 P, vec3 rd, uint seed, float ao, int pointShadowCount) {
+    vec3 N = vec3(0.0, 1.0, 0.0);
+    vec3 V = -rd;
+    FloorMat fm = evalFloor(P.xz);
+    vec3 col = shadeLighting(P, N, V, fm.albedo, fm.emission, FLOOR_F0, fm.roughness, 0.0, ao, pointShadowCount, seed);
+    return col;
+}
+
+vec3 traceReflectionRay(vec3 origin, vec3 dir, uint seed);
+
+vec3 shadeFloorSurface(vec3 P, vec3 rd, bool allowReflection, uint seed) {
+    vec3 N = vec3(0.0, 1.0, 0.0);
+    vec3 V = -rd;
+    int pc = int(U.params.x + 0.5);
+    float ao = computeAO(P + vec3(0.0, 0.002, 0.0), N, seed, 0.86);
+    FloorMat fm = evalFloor(P.xz);
+    vec3 col = shadeLighting(P, N, V, fm.albedo, fm.emission, FLOOR_F0, fm.roughness, 0.0, ao, pc, seed);
+    if (allowReflection && U.params.z > 0.5) {
+        vec3 rdir = reflect(rd, N);
+        vec3 refl = traceReflectionRay(P + vec3(0.0, 0.006, 0.0), rdir, seed);
+        float cosv = clamp(dot(N, V), 0.0, 1.0);
+        vec3 F = FLOOR_F0 + (vec3(1.0) - FLOOR_F0) * pow(1.0 - cosv, 5.0);
+        col += refl * F * 0.94;
+    }
+    return col;
+}
+
+vec3 traceReflectionRay(vec3 origin, vec3 dir, uint seed) {
+    payload.shadow = 0;
+    payload.t = -1.0;
+    traceRayEXT(tlas, gl_RayFlagsOpaqueEXT, 0xff, 0, 0, 0, origin, 0.001, dir, 130.0, 0);
+
+    float tf = floorHit(origin, dir);
+    bool meshHit = payload.t > 0.0 && (tf <= 0.0 || payload.t < tf);
+    int pc = min(int(U.params.x + 0.5), 1);
+    if (meshHit) {
+        Payload hp = payload;
+        vec3 N = hp.normal;
+        if (dot(N, dir) > 0.0) N = -N;
+        vec3 col = shadeLighting(hp.worldPos, N, -dir, hp.albedo, hp.emission, hp.f0, hp.roughness, hp.metallic,
+                                 1.0, pc, seed ^ 0x9e3779b9u);
+        return col;
+    }
+    if (tf > 0.0) {
+        vec3 fp = origin + dir * tf;
+        return shadeFloorBase(fp, dir, seed, 1.0, 0);
+    }
+    return skyColor(dir);
+}
+
+vec3 shadeMesh(Payload hp, vec3 rd, uint seed) {
+    vec3 N = hp.normal;
+    if (dot(N, rd) > 0.0) N = -N;
+    vec3 V = -rd;
+    int pc = int(U.params.x + 0.5);
+    float ao = computeAO(hp.worldPos, N, seed, 0.82);
+    vec3 col = shadeLighting(hp.worldPos, N, V, hp.albedo, hp.emission, hp.f0, hp.roughness, hp.metallic, ao, pc, seed);
+
+    // Liseré lumineux de style arcade sur les émissions
+    float cosv = clamp(dot(N, V), 0.0, 1.0);
+    float rim = pow(1.0 - cosv, 3.0);
+    col += hp.emission * rim * 0.09;
+
+    if (U.params.z > 0.5) {
+        vec3 rdir = reflect(rd, N);
+        vec3 refl = traceReflectionRay(hp.worldPos + N * 0.006, rdir, seed ^ 0x51f15e5u);
+        vec3 F = hp.f0 + (vec3(1.0) - hp.f0) * pow(1.0 - cosv, 5.0);
+        col += refl * F * (1.0 - 0.50 * hp.roughness);
+    }
+    return col;
+}
+
+void main() {
+    vec2 pix = gl_LaunchIDEXT.xy;
+    vec2 res = U.resolution.xy;
+    vec2 uv = (pix + 0.5) / res;
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec3 rd = normalize(U.cam_fwd.xyz + U.cam_right.xyz * (ndc.x * U.cam_right.w) + U.cam_up.xyz * (ndc.y * U.cam_up.w));
+    vec3 ro = U.cam_pos.xyz;
+    uint seed = uint(pix.x) * 1973u + uint(pix.y) * 9277u + uint(U.cam_fwd.w) * 26699u + 17u;
+
+    // Rayon primaire
+    payload.shadow = 0;
+    payload.t = -1.0;
+    traceRayEXT(tlas, gl_RayFlagsOpaqueEXT, 0xff, 0, 0, 0, ro, 0.0, rd, 220.0, 0);
+
+    float tf = floorHit(ro, rd);
+    bool meshHit = payload.t > 0.0 && (tf <= 0.0 || payload.t < tf);
+
+    vec3 color;
+    if (meshHit) {
+        Payload hp = payload;
+        color = shadeMesh(hp, rd, seed);
+    } else if (tf > 0.0) {
+        vec3 fp = ro + rd * tf;
+        color = shadeFloorSurface(fp, rd, true, seed);
+    } else {
+        color = skyColor(rd);
+    }
+
+    // Sécurité anti-NaN : les shaders HDR ne doivent jamais produire l'infini.
+    color = max(color, vec3(0.0));
+    color = min(color, vec3(64.0));
+    imageStore(hdrOutput, ivec2(pix), vec4(color, 1.0));
+}

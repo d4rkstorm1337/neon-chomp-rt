@@ -1,0 +1,111 @@
+#version 460
+// Post-traitement HDR -> LDR : upscale Catmull-Rom 9 points, bloom, tone
+// mapping ACES, étalonnage, vignette, aberration chromatique, grain.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D hdrTex;
+layout(set = 0, binding = 1) uniform sampler2D bloomHalfTex;
+layout(set = 0, binding = 2) uniform sampler2D bloomQuarterTex;
+layout(set = 0, binding = 3, rgba8) uniform writeonly image2D outTex;
+layout(push_constant) uniform PC {
+    float exposure;
+    float bloomStrength;
+    float threshold;
+    float bloomQuarter;
+    vec2 hdrSize;
+    float upscale;   // 1 = Catmull-Rom 9 points, 0 = bilinéaire
+    float aberration;
+    float time;
+    float pad0;
+    float pad1;
+    float pad2;
+} pc;
+
+vec3 cubicWeights(float f) {
+    float f2 = f * f;
+    float f3 = f2 * f;
+    return vec3(
+        -0.5 * f3 + f2 - 0.5 * f,
+        1.5 * f3 - 2.5 * f2 + 1.0,
+        -1.5 * f3 + 2.0 * f2 + 0.5 * f);
+}
+
+// Catmull-Rom 9 prélèvements (3x3 groupes bilinéaires, poids cubiques).
+vec3 sampleCatmullRom(sampler2D tex, vec2 uv, vec2 texSize) {
+    vec2 samplePos = uv * texSize;
+    vec2 tc1 = floor(samplePos - 0.5) + 0.5;
+    vec2 f = samplePos - tc1;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 w0 = -0.5 * f3 + f2 - 0.5 * f;
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+    vec2 w3 = 0.5 * f3 - 0.5 * f2;
+    vec2 w12 = w1 + w2;
+    vec2 tc0 = (tc1 - 1.0) / texSize;
+    vec2 tc3 = (tc1 + 2.0) / texSize;
+    vec2 tc12 = (tc1 + w2 / max(w12, vec2(1e-5))) / texSize;
+
+    vec3 c = vec3(0.0);
+    c += texture(tex, vec2(tc0.x, tc0.y)).rgb * (w0.x * w0.y);
+    c += texture(tex, vec2(tc12.x, tc0.y)).rgb * (w12.x * w0.y);
+    c += texture(tex, vec2(tc3.x, tc0.y)).rgb * (w3.x * w0.y);
+    c += texture(tex, vec2(tc0.x, tc12.y)).rgb * (w0.x * w12.y);
+    c += texture(tex, vec2(tc12.x, tc12.y)).rgb * (w12.x * w12.y);
+    c += texture(tex, vec2(tc3.x, tc12.y)).rgb * (w3.x * w12.y);
+    c += texture(tex, vec2(tc0.x, tc3.y)).rgb * (w0.x * w3.y);
+    c += texture(tex, vec2(tc12.x, tc3.y)).rgb * (w12.x * w3.y);
+    c += texture(tex, vec2(tc3.x, tc3.y)).rgb * (w3.x * w3.y);
+    return max(c, vec3(0.0));
+}
+
+vec3 ACESFilm(vec3 x) {
+    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+    ivec2 outSize = imageSize(outTex);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= outSize.x || p.y >= outSize.y) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(outSize);
+
+    vec2 centered = uv - 0.5;
+    float r2 = dot(centered, centered);
+    vec2 ca = centered * r2 * pc.aberration;
+
+    vec3 hdr;
+    if (pc.upscale > 0.5) {
+        vec3 cr = sampleCatmullRom(hdrTex, uv + ca, pc.hdrSize);
+        vec3 cg = sampleCatmullRom(hdrTex, uv, pc.hdrSize);
+        vec3 cb = sampleCatmullRom(hdrTex, uv - ca, pc.hdrSize);
+        hdr = vec3(cr.r, cg.g, cb.b);
+    } else {
+        hdr.r = texture(hdrTex, uv + ca).r;
+        hdr.g = texture(hdrTex, uv).g;
+        hdr.b = texture(hdrTex, uv - ca).b;
+    }
+
+    vec3 bloom = texture(bloomHalfTex, uv).rgb * pc.bloomStrength
+               + texture(bloomQuarterTex, uv).rgb * pc.bloomStrength * pc.bloomQuarter;
+    vec3 col = hdr + bloom * 0.55;
+
+    col *= pc.exposure;
+    col = max(col, vec3(0.0));
+    col = ACESFilm(col * 1.02);
+    col = mix(col, col * col * (3.0 - 2.0 * col), 0.20);
+    col = pow(col, vec3(1.0 / 2.2));
+    float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    col = mix(vec3(l), col, 1.12);
+    float vig = 1.0 - smoothstep(0.34, 0.96, length(centered * vec2(1.0, 0.90))) * 0.44;
+    col *= vig;
+    float grain = hash12(vec2(p) + fract(pc.time) * 173.0) - 0.5;
+    col += grain * (0.003 + 0.003 * (1.0 - l));
+    col = clamp(col, 0.0, 1.0);
+    imageStore(outTex, p, vec4(col, 1.0));
+}

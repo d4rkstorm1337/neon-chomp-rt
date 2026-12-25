@@ -1,0 +1,32 @@
+[package]
+name = "neon-chomp-rt"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+description = "NEON CHOMP RT — Pac-Man 3D en Rust avec ray tracing matériel Vulkan"
+
+[dependencies]
+ash = "0.38.0"
+ash-window = "0.13.0"
+winit = "0.30.13"
+raw-window-handle = "0.6.2"
+glam = "0.27.0"
+bytemuck = { version = "1.25.0", features = ["derive"] }
+gltf = "1.4.1"
+fontdue = "0.9.5"
+png = "0.17.16"
+rodio = "0.22.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

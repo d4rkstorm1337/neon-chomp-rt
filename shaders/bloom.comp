@@ -1,0 +1,66 @@
+#version 460
+// Bloom HDR multi-échelle :
+//   mode 0 : extraction des hautes lumières + downscale x2 (HDR -> demi-résolution)
+//   mode 1 : flou horizontal
+//   mode 2 : flou vertical
+//   mode 3 : downscale x2 (demi -> quart)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D srcTex;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dstTex;
+layout(push_constant) uniform PC {
+    int mode;
+    float threshold;
+    float spread;
+    float knee;
+} pc;
+
+vec3 prefilter(vec3 c) {
+    if (pc.mode != 0) return c;
+    float br = max(c.r, max(c.g, c.b));
+    float soft = clamp(br - pc.threshold + pc.knee, 0.0, 2.0 * pc.knee);
+    soft = soft * soft / (4.0 * pc.knee + 1e-4);
+    float contrib = max(soft, br - pc.threshold) / max(br, 1e-4);
+    // limite les feux follets et réchauffe légèrement les néons
+    return c * contrib;
+}
+
+void main() {
+    ivec2 dstSize = imageSize(dstTex);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= dstSize.x || p.y >= dstSize.y) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(dstSize);
+
+    vec3 sum = vec3(0.0);
+    if (pc.mode == 0 || pc.mode == 3) {
+        // Downscale 2x2 avec 4 prélèvements bilinéaires (filtre tente)
+        ivec2 srcSize = textureSize(srcTex, 0);
+        vec2 px = 1.0 / vec2(srcSize);
+        // les coordonnées correspondent aux coins de 2x2 texels source
+        sum += prefilter(texture(srcTex, uv + px * vec2(-0.5, -0.5)).rgb);
+        sum += prefilter(texture(srcTex, uv + px * vec2( 0.5, -0.5)).rgb);
+        sum += prefilter(texture(srcTex, uv + px * vec2(-0.5,  0.5)).rgb);
+        sum += prefilter(texture(srcTex, uv + px * vec2( 0.5,  0.5)).rgb);
+        sum *= 0.25;
+    } else {
+        // Flou gaussien séparable 9 points (poids sigma ~ 2.2)
+        ivec2 srcSize = textureSize(srcTex, 0);
+        vec2 px = 1.0 / vec2(srcSize);
+        vec2 dir = (pc.mode == 1) ? vec2(px.x, 0.0) : vec2(0.0, px.y);
+        dir *= pc.spread;
+        const float w0 = 0.1974;
+        const float w1 = 0.1747;
+        const float w2 = 0.1211;
+        const float w3 = 0.0656;
+        const float w4 = 0.0278;
+        sum = texture(srcTex, uv).rgb * w0;
+        sum += texture(srcTex, uv + dir * 1.0).rgb * w1;
+        sum += texture(srcTex, uv - dir * 1.0).rgb * w1;
+        sum += texture(srcTex, uv + dir * 2.0).rgb * w2;
+        sum += texture(srcTex, uv - dir * 2.0).rgb * w2;
+        sum += texture(srcTex, uv + dir * 3.0).rgb * w3;
+        sum += texture(srcTex, uv - dir * 3.0).rgb * w3;
+        sum += texture(srcTex, uv + dir * 4.0).rgb * w4;
+        sum += texture(srcTex, uv - dir * 4.0).rgb * w4;
+    }
+    imageStore(dstTex, p, vec4(max(sum, vec3(0.0)), 1.0));
+}

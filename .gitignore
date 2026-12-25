@@ -1,0 +1,5 @@
+/target
+highscore.txt
+.DS_Store
+*.log
+!docs/benchmarks/logs/*.log
